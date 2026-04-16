@@ -17,6 +17,47 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+#ifdef LAB_PGTBL
+static pte_t*
+walkl1(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+
+  if(va >= MAXVA)
+    return 0;
+  pte = &pagetable[PX(2, va)];
+  if((*pte & PTE_V) == 0)
+    return 0;
+  pagetable = (pagetable_t)PTE2PA(*pte);
+  return &pagetable[PX(1, va)];
+}
+
+static int
+mapsuperpage(pagetable_t pagetable, uint64 va, uint64 pa, int perm)
+{
+  pte_t *pte;
+
+  if((va % SUPERPGSIZE) != 0 || (pa % SUPERPGSIZE) != 0)
+    panic("mapsuperpage: not aligned");
+
+  pte = &pagetable[PX(2, va)];
+  if((*pte & PTE_V) == 0){
+    pagetable_t next = (pagetable_t)kalloc();
+    if(next == 0)
+      return -1;
+    memset(next, 0, PGSIZE);
+    *pte = PA2PTE(next) | PTE_V;
+  }
+
+  pagetable = (pagetable_t)PTE2PA(*pte);
+  pte = &pagetable[PX(1, va)];
+  if(*pte & PTE_V)
+    panic("mapsuperpage: remap");
+  *pte = PA2PTE(pa) | perm | PTE_V;
+  return 0;
+}
+#endif
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -202,6 +243,12 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 
   for(a = va; a < va + npages*PGSIZE; a += sz){
     sz = PGSIZE;
+#ifdef LAB_PGTBL
+    pte = walkl1(pagetable, a);
+    if(pte && (*pte & PTE_V) && PTE_LEAF(*pte)){
+      sz = SUPERPGSIZE;
+    } else
+#endif
     if((pte = walk(pagetable, a, 0)) == 0)
       panic("uvmunmap: walk");
     if((*pte & PTE_V) == 0) {
@@ -212,6 +259,11 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
       panic("uvmunmap: not a leaf");
     if(do_free){
       uint64 pa = PTE2PA(*pte);
+#ifdef LAB_PGTBL
+      if(sz == SUPERPGSIZE)
+        superdecref(pa);
+      else
+#endif
       kfree((void*)pa);
     }
     *pte = 0;
@@ -263,6 +315,21 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
   oldsz = PGROUNDUP(oldsz);
   for(a = oldsz; a < newsz; a += sz){
     sz = PGSIZE;
+#ifdef LAB_PGTBL
+    if((a % SUPERPGSIZE) == 0 && newsz - a >= SUPERPGSIZE){
+      mem = superalloc();
+      if(mem){
+        sz = SUPERPGSIZE;
+        memset(mem, 0, sz);
+        if(mapsuperpage(pagetable, a, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+          superdecref((uint64)mem);
+          uvmdealloc(pagetable, a, oldsz);
+          return 0;
+        }
+        continue;
+      }
+    }
+#endif
     mem = kalloc();
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
@@ -345,13 +412,22 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 
   for(i = 0; i < sz; i += szinc){
     szinc = PGSIZE;
-    szinc = PGSIZE;
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+#ifdef LAB_PGTBL
+    if((pte = walkl1(old, i)) && (*pte & PTE_V) && PTE_LEAF(*pte)){
+      szinc = SUPERPGSIZE;
+      if(mapsuperpage(new, i, pa, flags) != 0){
+        goto err;
+      }
+      superincref(pa);
+      continue;
+    }
+#endif
     if((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char*)pa, PGSIZE);
@@ -488,9 +564,30 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 
 
 #ifdef LAB_PGTBL
+static void
+vmprint_walk(pagetable_t pagetable, int level, int depth, uint64 base)
+{
+  for(int i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    uint64 va;
+
+    if((pte & PTE_V) == 0)
+      continue;
+
+    va = base + ((uint64)i << PXSHIFT(level));
+    for(int j = 0; j < depth; j++)
+      printf(" ..");
+    printf("%p: pte %p pa %p\n", (void*)va, (void*)pte, (void*)PTE2PA(pte));
+
+    if(!PTE_LEAF(pte) && level > 0)
+      vmprint_walk((pagetable_t)PTE2PA(pte), level - 1, depth + 1, va);
+  }
+}
+
 void
 vmprint(pagetable_t pagetable) {
-  // your code here
+  printf("page table %p\n", pagetable);
+  vmprint_walk(pagetable, 2, 1, 0);
 }
 #endif
 
