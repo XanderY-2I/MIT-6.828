@@ -110,6 +110,11 @@ void            yield(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+uint64          mmap_create(struct proc*, struct file*, uint64, int, int, uint64);
+int             mmap_remove(struct proc*, uint64, uint64);
+int             mmap_handle_pagefault(struct proc*, uint64, int);
+int             mmap_copy_vmas(struct proc*, struct proc*);
+void            mmap_proc_exit(struct proc*);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

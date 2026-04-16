@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 
 struct cpu cpus[NCPU];
 
@@ -17,6 +21,258 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+
+static struct vma*
+find_vma(struct proc *p, uint64 va)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(v->used && va >= v->addr && va < v->addr + v->len)
+      return v;
+  }
+  return 0;
+}
+
+static int
+vma_overlap(struct proc *p, uint64 addr, uint64 len)
+{
+  uint64 end = addr + len;
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(!v->used)
+      continue;
+    uint64 vend = v->addr + v->len;
+    if(!(end <= v->addr || addr >= vend))
+      return 1;
+  }
+  return 0;
+}
+
+static int
+vma_writeback(struct proc *p, struct vma *v, uint64 addr, uint64 len)
+{
+  if(!(v->flags & MAP_SHARED))
+    return 0;
+
+  for(uint64 a = addr; a < addr + len; a += PGSIZE){
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+
+    uint64 pa = PTE2PA(*pte);
+    uint64 foff = v->offset + (a - v->addr);
+    uint n = PGSIZE;
+    if(a + PGSIZE > addr + len)
+      n = (uint)((addr + len) - a);
+
+    begin_op();
+    ilock(v->f->ip);
+    if(foff >= v->f->ip->size){
+      iunlock(v->f->ip);
+      end_op();
+      continue;
+    }
+    if(foff + n > v->f->ip->size)
+      n = (uint)(v->f->ip->size - foff);
+
+    if(writei(v->f->ip, 0, pa, (uint)foff, n) != n){
+      iunlock(v->f->ip);
+      end_op();
+      return -1;
+    }
+    iunlock(v->f->ip);
+    end_op();
+  }
+
+  return 0;
+}
+
+uint64
+mmap_create(struct proc *p, struct file *f, uint64 len, int prot, int flags, uint64 off)
+{
+  uint64 rlen;
+  uint64 low;
+  uint64 high;
+  uint64 addr;
+  struct vma *freev = 0;
+
+  if(len == 0)
+    return (uint64)-1;
+  if((flags & (MAP_SHARED | MAP_PRIVATE)) == 0)
+    return (uint64)-1;
+  if((flags & MAP_SHARED) && (flags & MAP_PRIVATE))
+    return (uint64)-1;
+
+  if((prot & PROT_READ) && !f->readable)
+    return (uint64)-1;
+  if((flags & MAP_SHARED) && (prot & PROT_WRITE) && !f->writable)
+    return (uint64)-1;
+
+  rlen = PGROUNDUP(len);
+  if(rlen == 0)
+    return (uint64)-1;
+
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vmas[i].used){
+      freev = &p->vmas[i];
+      break;
+    }
+  }
+  if(freev == 0)
+    return (uint64)-1;
+
+  low = PGROUNDUP(p->sz);
+  high = TRAPFRAME;
+  if(high <= low || high - low < rlen)
+    return (uint64)-1;
+
+  addr = PGROUNDDOWN(high - rlen);
+  while(addr >= low){
+    if(!vma_overlap(p, addr, rlen))
+      break;
+    if(addr < PGSIZE)
+      return (uint64)-1;
+    addr -= PGSIZE;
+  }
+
+  if(addr < low)
+    return (uint64)-1;
+
+  freev->used = 1;
+  freev->addr = addr;
+  freev->len = rlen;
+  freev->prot = prot;
+  freev->flags = flags;
+  freev->offset = off;
+  freev->f = filedup(f);
+
+  return addr;
+}
+
+int
+mmap_remove(struct proc *p, uint64 addr, uint64 len)
+{
+  struct vma *v;
+  uint64 end;
+  uint64 vend;
+
+  if(len == 0)
+    return -1;
+  addr = PGROUNDDOWN(addr);
+  len = PGROUNDUP(len);
+  end = addr + len;
+
+  v = find_vma(p, addr);
+  if(v == 0)
+    return -1;
+
+  vend = v->addr + v->len;
+  if(end > vend)
+    return -1;
+  if(addr != v->addr && end != vend)
+    return -1;
+
+  if(vma_writeback(p, v, addr, len) < 0)
+    return -1;
+
+  for(uint64 a = addr; a < end; a += PGSIZE){
+    pte_t *pte = walk(p->pagetable, a, 0);
+    if(pte && (*pte & PTE_V))
+      uvmunmap(p->pagetable, a, 1, 1);
+  }
+
+  if(addr == v->addr && end == vend){
+    fileclose(v->f);
+    memset(v, 0, sizeof(*v));
+  } else if(addr == v->addr){
+    v->addr += len;
+    v->offset += len;
+    v->len -= len;
+  } else {
+    v->len -= len;
+  }
+
+  return 0;
+}
+
+int
+mmap_handle_pagefault(struct proc *p, uint64 va, int scause)
+{
+  struct vma *v;
+  uint64 a;
+  uint64 off;
+  uint n;
+  char *mem;
+  int perm;
+
+  if(va >= TRAPFRAME)
+    return -1;
+
+  a = PGROUNDDOWN(va);
+  v = find_vma(p, a);
+  if(v == 0)
+    return -1;
+
+  if(scause == 15 && !(v->prot & PROT_WRITE))
+    return -1;
+  if(scause == 13 && !(v->prot & PROT_READ))
+    return -1;
+  if(scause == 12 && !(v->prot & PROT_EXEC))
+    return -1;
+
+  mem = kalloc();
+  if(mem == 0)
+    return -1;
+  memset(mem, 0, PGSIZE);
+
+  off = v->offset + (a - v->addr);
+  n = PGSIZE;
+  if(a + PGSIZE > v->addr + v->len)
+    n = (uint)((v->addr + v->len) - a);
+
+  ilock(v->f->ip);
+  if(readi(v->f->ip, 0, (uint64)mem, (uint)off, n) < 0){
+    iunlock(v->f->ip);
+    kfree(mem);
+    return -1;
+  }
+  iunlock(v->f->ip);
+
+  perm = PTE_U;
+  if(v->prot & PROT_READ)
+    perm |= PTE_R;
+  if(v->prot & PROT_WRITE)
+    perm |= (PTE_R | PTE_W);
+  if(v->prot & PROT_EXEC)
+    perm |= PTE_X;
+
+  if(mappages(p->pagetable, a, PGSIZE, (uint64)mem, perm) < 0){
+    kfree(mem);
+    return -1;
+  }
+
+  return 0;
+}
+
+int
+mmap_copy_vmas(struct proc *p, struct proc *np)
+{
+  for(int i = 0; i < NVMA; i++){
+    np->vmas[i] = p->vmas[i];
+    if(np->vmas[i].used)
+      np->vmas[i].f = filedup(p->vmas[i].f);
+  }
+  return 0;
+}
+
+void
+mmap_proc_exit(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used)
+      mmap_remove(p, p->vmas[i].addr, p->vmas[i].len);
+  }
+}
 
 extern char trampoline[]; // trampoline.S
 
@@ -124,6 +380,7 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  memset(p->vmas, 0, sizeof(p->vmas));
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -296,6 +553,12 @@ fork(void)
   }
   np->sz = p->sz;
 
+  if(mmap_copy_vmas(p, np) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
@@ -350,6 +613,8 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  mmap_proc_exit(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

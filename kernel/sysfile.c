@@ -503,3 +503,44 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  uint64 len;
+  int prot;
+  int flags;
+  int fd;
+  uint64 off;
+  struct file *f;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argaddr(5, &off);
+
+  if(addr != 0 || off != 0)
+    return -1;
+  if(argfd(4, 0, &f) < 0)
+    return -1;
+  if(f->type != FD_INODE)
+    return -1;
+
+  return mmap_create(myproc(), f, len, prot, flags, off);
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  uint64 len;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  if(mmap_remove(myproc(), addr, len) < 0)
+    return -1;
+  return 0;
+}
