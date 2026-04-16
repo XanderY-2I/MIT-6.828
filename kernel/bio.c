@@ -23,15 +23,40 @@
 #include "fs.h"
 #include "buf.h"
 
+#define NBKT 61
+
+struct bucket {
+  struct spinlock lock;
+  struct buf head;
+};
+
 struct {
   struct spinlock lock;
   struct buf buf[NBUF];
-
-  // Linked list of all buffers, through prev/next.
-  // Sorted by how recently the buffer was used.
-  // head.next is most recent, head.prev is least.
-  struct buf head;
+  struct bucket bkt[NBKT];
 } bcache;
+
+static uint
+bhash(uint dev, uint blockno)
+{
+  return (dev ^ blockno) % NBKT;
+}
+
+static void
+blist_remove(struct buf *b)
+{
+  b->next->prev = b->prev;
+  b->prev->next = b->next;
+}
+
+static void
+blist_insert(struct buf *head, struct buf *b)
+{
+  b->next = head->next;
+  b->prev = head;
+  head->next->prev = b;
+  head->next = b;
+}
 
 void
 binit(void)
@@ -40,15 +65,19 @@ binit(void)
 
   initlock(&bcache.lock, "bcache");
 
-  // Create linked list of buffers
-  bcache.head.prev = &bcache.head;
-  bcache.head.next = &bcache.head;
+  for(int i = 0; i < NBKT; i++){
+    initlock(&bcache.bkt[i].lock, "bcache.bucket");
+    bcache.bkt[i].head.prev = &bcache.bkt[i].head;
+    bcache.bkt[i].head.next = &bcache.bkt[i].head;
+  }
+
   for(b = bcache.buf; b < bcache.buf+NBUF; b++){
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
     initsleeplock(&b->lock, "buffer");
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
+    b->refcnt = 0;
+    b->valid = 0;
+    b->dev = (uint)-1;
+    b->blockno = 0;
+    blist_insert(&bcache.bkt[0].head, b);
   }
 }
 
@@ -59,33 +88,81 @@ static struct buf*
 bget(uint dev, uint blockno)
 {
   struct buf *b;
+  uint h = bhash(dev, blockno);
 
-  acquire(&bcache.lock);
-
-  // Is the block already cached?
-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
-    if(b->dev == dev && b->blockno == blockno){
-      b->refcnt++;
-      release(&bcache.lock);
-      acquiresleep(&b->lock);
-      return b;
+  while(1){
+    acquire(&bcache.bkt[h].lock);
+    for(b = bcache.bkt[h].head.next; b != &bcache.bkt[h].head; b = b->next){
+      if(b->dev == dev && b->blockno == blockno){
+        b->refcnt++;
+        release(&bcache.bkt[h].lock);
+        acquiresleep(&b->lock);
+        return b;
+      }
     }
-  }
 
-  // Not cached.
-  // Recycle the least recently used (LRU) unused buffer.
-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
-    if(b->refcnt == 0) {
-      b->dev = dev;
-      b->blockno = blockno;
-      b->valid = 0;
-      b->refcnt = 1;
-      release(&bcache.lock);
-      acquiresleep(&b->lock);
-      return b;
+    for(b = bcache.bkt[h].head.next; b != &bcache.bkt[h].head; b = b->next){
+      if(b->refcnt == 0){
+        blist_remove(b);
+        b->dev = dev;
+        b->blockno = blockno;
+        b->valid = 0;
+        b->refcnt = 1;
+        blist_insert(&bcache.bkt[h].head, b);
+        release(&bcache.bkt[h].lock);
+        acquiresleep(&b->lock);
+        return b;
+      }
     }
+    release(&bcache.bkt[h].lock);
+
+    struct buf *victim = 0;
+    int vb = -1;
+    for(int i = 0; i < NBKT; i++){
+      if(i == (int)h)
+        continue;
+      acquire(&bcache.bkt[i].lock);
+      for(b = bcache.bkt[i].head.next; b != &bcache.bkt[i].head; b = b->next){
+        if(b->refcnt == 0){
+          victim = b;
+          vb = i;
+          blist_remove(victim);
+          break;
+        }
+      }
+      release(&bcache.bkt[i].lock);
+      if(victim)
+        break;
+    }
+
+    if(victim == 0)
+      panic("bget: no buffers");
+
+    acquire(&bcache.bkt[h].lock);
+    for(b = bcache.bkt[h].head.next; b != &bcache.bkt[h].head; b = b->next){
+      if(b->dev == dev && b->blockno == blockno){
+        b->refcnt++;
+        release(&bcache.bkt[h].lock);
+
+        acquire(&bcache.bkt[vb].lock);
+        blist_insert(&bcache.bkt[vb].head, victim);
+        release(&bcache.bkt[vb].lock);
+
+        acquiresleep(&b->lock);
+        return b;
+      }
+    }
+
+    victim->dev = dev;
+    victim->blockno = blockno;
+    victim->valid = 0;
+    victim->refcnt = 1;
+    blist_insert(&bcache.bkt[h].head, victim);
+    release(&bcache.bkt[h].lock);
+
+    acquiresleep(&victim->lock);
+    return victim;
   }
-  panic("bget: no buffers");
 }
 
 // Return a locked buf with the contents of the indicated block.
@@ -121,33 +198,26 @@ brelse(struct buf *b)
 
   releasesleep(&b->lock);
 
-  acquire(&bcache.lock);
+  uint h = bhash(b->dev, b->blockno);
+  acquire(&bcache.bkt[h].lock);
   b->refcnt--;
-  if (b->refcnt == 0) {
-    // no one is waiting for it.
-    b->next->prev = b->prev;
-    b->prev->next = b->next;
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
-  }
-  
-  release(&bcache.lock);
+  release(&bcache.bkt[h].lock);
 }
 
 void
 bpin(struct buf *b) {
-  acquire(&bcache.lock);
+  uint h = bhash(b->dev, b->blockno);
+  acquire(&bcache.bkt[h].lock);
   b->refcnt++;
-  release(&bcache.lock);
+  release(&bcache.bkt[h].lock);
 }
 
 void
 bunpin(struct buf *b) {
-  acquire(&bcache.lock);
+  uint h = bhash(b->dev, b->blockno);
+  acquire(&bcache.bkt[h].lock);
   b->refcnt--;
-  release(&bcache.lock);
+  release(&bcache.bkt[h].lock);
 }
 
 

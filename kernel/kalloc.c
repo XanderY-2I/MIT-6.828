@@ -18,15 +18,27 @@ struct run {
   struct run *next;
 };
 
+struct kmem_cpu {
+  struct spinlock lock;
+  struct run *freelist;
+};
+
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} gmem;
+
+struct kmem_cpu kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for(int i = 0; i < NCPU; i++){
+    initlock(&kmem[i].lock, "kmem");
+    kmem[i].freelist = 0;
+  }
+  initlock(&gmem.lock, "pmem");
+  gmem.freelist = 0;
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -34,9 +46,16 @@ void
 freerange(void *pa_start, void *pa_end)
 {
   char *p;
+
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    struct run *r = (struct run*)p;
+    memset(p, 1, PGSIZE);
+    acquire(&gmem.lock);
+    r->next = gmem.freelist;
+    gmem.freelist = r;
+    release(&gmem.lock);
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -55,11 +74,10 @@ kfree(void *pa)
   memset(pa, 1, PGSIZE);
 
   r = (struct run*)pa;
-
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  acquire(&gmem.lock);
+  r->next = gmem.freelist;
+  gmem.freelist = r;
+  release(&gmem.lock);
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,11 +88,11 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
+  acquire(&gmem.lock);
+  r = gmem.freelist;
   if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+    gmem.freelist = r->next;
+  release(&gmem.lock);
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
